@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>差分コピー</title>
+<style>
+:root{--bg:#f4f7f7;--card:#fff;--ink:#14292c;--sub:#54696c;--line:#c9d5d6;--main:#1f6f78;--on:#fff;--warn:#a63c10}
+@media(prefers-color-scheme:dark){:root{--bg:#101a1c;--card:#1a282a;--ink:#e6eff0;--sub:#a0b4b6;--line:#38494c;--main:#6cc0c8;--on:#0d2023;--warn:#ffab85}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px 16px 150px}
+h1{font-size:22px;margin:0 0 12px}
+.pick{display:block;width:100%;min-height:68px;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:0 0 10px;color:var(--ink);font:inherit;overflow-wrap:anywhere}
+.pick small{display:block;color:var(--sub)}
+label.c{display:flex;gap:12px;align-items:center;min-height:48px;padding:6px 0}
+input[type=checkbox]{width:22px;height:22px;flex:none;accent-color:var(--main)}
+select{width:100%;min-height:48px;font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:0 10px}
+.sub{color:var(--sub);font-size:14px;overflow-wrap:anywhere}
+#msg{margin:16px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+#msg.err{color:var(--warn);font-weight:600}
+#sum{font-weight:600;margin:16px 0 8px}
+ul{list-style:none;padding:0;margin:8px 0}
+li{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+li .sub{display:block}
+footer{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line);padding:10px 16px calc(12px + env(safe-area-inset-bottom))}
+footer>div{max-width:608px;margin:0 auto}
+.row{display:flex;gap:10px}
+.row button{flex:1;min-height:50px;border-radius:10px;font:inherit;font-weight:600;border:1px solid var(--main);background:transparent;color:var(--main)}
+.row button.p{background:var(--main);color:var(--on)}
+button:disabled,select:disabled{opacity:.45}
+:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+progress{width:100%;accent-color:var(--main)}
+#stat{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+</style>
+</head>
+<body>
+<main>
+<h1>差分コピー</h1>
+<button class="pick" id="src"></button>
+<button class="pick" id="dst"></button>
+<div class="sub" id="target"></div>
+<label class="c"><input type="checkbox" id="sub" checked>コピー先の中に、コピー元と同じ名前のフォルダを作る</label>
+<label class="c"><input type="checkbox" id="any">名前や場所が違っても、同じ内容のファイルがコピー先にあればコピーしない</label>
+<label for="conf" class="sub">同じ名前で内容が違うとき</label>
+<select id="conf"><option value="newer">コピー元が新しければ上書き</option><option value="both">別名で両方残す</option><option value="skip">コピーしない</option></select>
+<div id="msg" role="status"></div>
+<div id="sum"></div>
+<select id="filter" aria-label="一覧の表示"><option value="copy">コピーするファイル</option><option value="same">同じ内容のファイル</option><option value="care">コピーしない・要確認</option><option value="all">すべて</option></select>
+<ul id="list"></ul>
+</main>
+<footer><div>
+<div id="busy" hidden><div class="sub" id="stat"></div><progress id="bar" max="1"></progress></div>
+<div class="row"><button id="check">確認する</button><button id="copy" class="p" hidden></button></div>
+</div></footer>
+<script>
+'use strict';
+// ---- コピー処理。ファイルはこの端末の中だけで扱い、どこにも送信しない ----
+const COPIES = new Set(['new','update','both']), CHUNK = 4 << 20;
+const key = s => s.normalize('NFC').toLowerCase();
+const join = (d, n) => d ? d + '/' + n : n;
+const ignored = n => n === '.DS_Store' || n.endsWith('.crswap');
+class Cancelled extends Error {}
+function why(e) {
+  return ({NotAllowedError:'許可がないため、読み書きできません', NotFoundError:'ファイルが見つかりません',
+    QuotaExceededError:'空き容量が足りません', NoModificationAllowedError:'書き込めない場所か、ほかで使用中です',
+    TypeError:'使えない名前です', NotReadableError:'読み込めません(途中で変更された可能性があります)'})[e.name] || e.message || String(e);
+}
+class Engine {
+  constructor(src, dst, progress, journal) { this.src = src; this.dst = dst; this.progress = progress; this.journal = journal; this.cancel = false; }
+  check() { if (this.cancel) throw new Cancelled('中止しました'); }
+  async ls(dir) {
+    const out = [];
+    for await (const [name, h] of dir.entries()) if (!ignored(name)) out.push({name, h, dir: h.kind === 'directory'});
+    return out.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  }
+  find(list, name, siblings) {
+    const k = key(name);
+    return list.find(e => e.name === name) || list.find(e => key(e.name) === k && !(siblings && siblings.has(e.name)));
+  }
+  async same(f, g) {            // 中身を1バイトずつ比べる
+    if (f.size !== g.size) return false;
+    for (let p = 0; p < f.size; p += CHUNK) {
+      this.check();
+      const [a, b] = (await Promise.all([f.slice(p, p + CHUNK).arrayBuffer(), g.slice(p, p + CHUNK).arrayBuffer()])).map(x => new Uint8Array(x));
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  async plan(o) {               // 比べるだけ。何も書き込まない
+    this.o = o; this.items = []; this.dirs = []; this.n = 0; this.bySize = new Map();
+    const inside = await this.src.resolve(this.dst).catch(() => null);
+    if (inside) throw new Error('コピー先がコピー元と同じか、その中にあります。別の場所を選んでください。');
+    let target = this.dst;
+    if (o.sub) {
+      const e = this.find(await this.ls(this.dst), o.sub);
+      if (e && !e.dir) throw new Error(`コピー先に「${o.sub}」という名前のファイルがあります。`);
+      target = e ? e.h : null;
+    }
+    if (target && await target.isSameEntry(this.src)) throw new Error('コピー元とコピー先が同じフォルダです。');
+    const handles = new Map(); if (target) handles.set('', target);
+    if (o.any && target) await this.index(target, '');
+    await this.walk(this.src, target, '', handles);
+    return {items: this.items, dirs: this.dirs, handles, sub: o.sub};
+  }
+  async index(dir, rel) {
+    this.check(); this.progress(0, rel);
+    if (await dir.isSameEntry(this.src)) return;
+    let all; try { all = await this.ls(dir); } catch { return; }
+    for (const e of all) {
+      this.check();
+      if (e.dir) { await this.index(e.h, join(rel, e.name)); continue; }
+      try {
+        const {size} = await e.h.getFile();
+        if (size) { if (!this.bySize.has(size)) this.bySize.set(size, []); this.bySize.get(size).push({rel: join(rel, e.name), h: e.h}); }
+      } catch {}
+    }
+  }
+  async walk(s, d, rel, handles) {
+    this.check();
+    const from = await this.ls(s), to = d ? await this.ls(d) : [];
+    const siblings = new Set(from.map(e => e.name)), used = new Set([...from, ...to].map(e => key(e.name)));
+    for (const e of from) if (!e.dir) {
+      this.check(); this.progress(++this.n, join(rel, e.name));
+      const it = {rel: join(rel, e.name), dir: rel, name: e.name, h: e.h, size: 0, note: ''};
+      try { await this.file(it, e, to, siblings, used); }
+      catch (x) { if (x instanceof Cancelled) throw x; it.act = 'bad'; it.note = why(x); }
+      this.items.push(it);
+    }
+    for (const e of from) if (e.dir) {
+      const r = join(rel, e.name), t = this.find(to, e.name, siblings);
+      const bad = note => this.items.push({rel: r, act: 'bad', size: 0, note});
+      if (t && !t.dir) { bad('コピー先に同じ名前のファイルがあります'); continue; }
+      if (t) handles.set(r, t.h); else this.dirs.push({rel: r, parent: rel, name: e.name});
+      try { await this.walk(e.h, t ? t.h : null, r, handles); }
+      catch (x) { if (x instanceof Cancelled) throw x; bad('フォルダを読めません: ' + why(x)); }
+    }
+  }
+  async file(it, e, to, siblings, used) {
+    const f = await e.h.getFile(); it.size = f.size;
+    const t = this.find(to, e.name, siblings);
+    const set = (act, note = '') => { it.act = act; it.note = note; };
+    if (t && t.dir) return set('bad', 'コピー先に同じ名前のフォルダがあります');
+    const g = t && await t.h.getFile();
+    if (g && await this.same(f, g)) return set('same');
+    if (g && this.journal.has(join(this.o.sub || '', it.rel))) { it.name = t.name; return set('update', '前回の途中で止まったファイル'); }
+    for (const c of this.bySize.get(f.size) || []) {
+      let hit = false;
+      try { hit = await this.same(f, await c.h.getFile()); } catch (x) { if (x instanceof Cancelled) throw x; }
+      if (hit) return set('same', '同じ内容: ' + c.rel);
+    }
+    if (!g) return set('new');
+    if (this.o.conf === 'skip') return set('older', '内容が違いますが、コピーしません');
+    if (this.o.conf === 'newer') {
+      if (f.lastModified > g.lastModified) { it.name = t.name; return set('update'); }
+      return set('older', '内容は違いますが、コピー先のほうが新しいか同じ日時です');
+    }
+    const dot = e.name.lastIndexOf('.'), stem = dot > 0 ? e.name.slice(0, dot) : e.name, ext = dot > 0 ? e.name.slice(dot) : '';
+    for (let n = 2; ; n++) {
+      const name = `${stem} ${n}${ext}`, c = this.find(to, name);
+      if (c && !c.dir) {
+        if (await this.same(f, await c.h.getFile())) return set('same', '同じ内容: ' + name);
+        if (this.journal.has(join(this.o.sub || '', join(it.dir, name)))) { it.name = c.name; return set('update', '前回の途中で止まったファイル'); }
+      }
+      if (!used.has(key(name))) { used.add(key(name)); it.name = name; return set('both', '別名: ' + name); }
+    }
+  }
+  async mkdir(parent, name) { return parent.getDirectoryHandle(name, {create: true}); }
+  async run(plan) {
+    const r = {copied: 0, failures: [], cancelled: false}, hs = new Map(plan.handles);
+    if (!hs.has('')) hs.set('', await this.mkdir(this.dst, plan.sub));
+    for (const d of plan.dirs) {
+      if (this.cancel) { r.cancelled = true; return r; }
+      if (!hs.has(d.parent)) continue;
+      try { hs.set(d.rel, await this.mkdir(hs.get(d.parent), d.name)); } catch (x) { r.failures.push(d.rel + ': ' + why(x)); }
+    }
+    let done = 0;
+    for (const it of plan.items) {
+      if (!COPIES.has(it.act)) continue;
+      if (this.cancel) { r.cancelled = true; break; }
+      this.progress(done, it.rel);
+      try {
+        const dir = hs.get(it.dir);
+        if (!dir) throw new Error('フォルダを作れなかったため、コピーしていません');
+        await this.copy(it, dir, join(plan.sub || '', join(it.dir, it.name)), done);
+        r.copied++;
+      } catch (x) {
+        if (x instanceof Cancelled) { r.cancelled = true; break; }
+        r.failures.push(it.rel + ': ' + why(x));
+      }
+      done += it.size;
+    }
+    return r;
+  }
+  async copy(it, dir, path, base) {
+    const f = await it.h.getFile();
+    if (f.size !== it.size) throw new Error('確認のあとに、ファイルの内容が変わりました');
+    const fresh = it.act !== 'update';
+    if (fresh) {
+      let there = true;
+      try { await dir.getFileHandle(it.name); } catch (x) { if (x.name === 'NotFoundError') there = false; else if (x.name !== 'TypeMismatchError') throw x; }
+      if (there) throw new Error('確認のあとに、コピー先に同じ名前のファイルができました');
+    }
+    this.journal.add(path);     // 途中で画面が閉じても、次回やり直せるように記録
+    let w, finished = false, closing = false;
+    try {
+      const h = await dir.getFileHandle(it.name, {create: fresh});
+      w = await h.createWritable();
+      for (let p = 0; p < f.size; p += CHUNK) {
+        this.check();
+        await w.write(await f.slice(p, p + CHUNK).arrayBuffer());
+        this.progress(base + Math.min(f.size, p + CHUNK), it.rel);
+      }
+      closing = true;
+      await w.close();
+      if ((await h.getFile()).size !== f.size) throw new Error('最後まで書き込めませんでした');
+      finished = true;
+    } finally {
+      if (finished) this.journal.delete(path);
+      else {
+        if (w && !closing) await w.abort().catch(() => {});
+        if (fresh) await dir.removeEntry(it.name).then(() => this.journal.delete(path), () => {});
+        else if (!closing) this.journal.delete(path);   // 入れ替え前なので古い版はそのまま
+      }
+    }
+  }
+}
+const journal = {
+  load() { try { return new Set(JSON.parse(localStorage.getItem('unfinished') || '[]')); } catch { return new Set(); } },
+  save(s) { try { localStorage.setItem('unfinished', JSON.stringify([...s])); } catch {} },
+  has(p) { return this.load().has(p); },
+  add(p) { const s = this.load(); s.add(p); this.save(s); },
+  delete(p) { const s = this.load(); s.delete(p); this.save(s); }
+};
+
+// ---- 画面 ----
+const $ = id => document.getElementById(id);
+const S = {src: null, dst: null, phase: 'idle', plan: null, result: null, error: '', engine: null};
+const LABEL = {new:'新規', update:'上書き', both:'別名', same:'同じ', older:'対象外', bad:'問題'};
+const SHOW = {copy: a => COPIES.has(a), same: a => a === 'same', care: a => a === 'older' || a === 'bad', all: () => true};
+const supported = 'showDirectoryPicker' in window;
+const busy = () => S.phase === 'planning' || S.phase === 'copying';
+const size = n => n < 1000 ? n + ' B' : n < 1e6 ? (n/1e3).toFixed(0) + ' KB' : n < 1e9 ? (n/1e6).toFixed(1) + ' MB' : (n/1e9).toFixed(2) + ' GB';
+
+function pickLabel(el, title, h) {
+  const s = document.createElement('small'); s.textContent = title;
+  el.replaceChildren(s, h ? h.name || '(選択済み)' : 'タップしてフォルダを選ぶ');
+}
+function render() {
+  const p = S.plan, b = busy();
+  pickLabel($('src'), 'コピー元', S.src); pickLabel($('dst'), 'コピー先', S.dst);
+  for (const i of ['src','dst','sub','any','conf']) $(i).disabled = b || !supported;
+  $('target').textContent = S.src && S.dst ? '保存される場所: ' + S.dst.name + ($('sub').checked ? '/' + S.src.name : '') : '';
+  let m = '';
+  if (!supported) m = 'このブラウザではフォルダを読み書きできません。Chrome(バージョン132以降)で開いてください。';
+  else if (S.error) m = S.error;
+  else if (S.result) {
+    const r = S.result, n = r.failures.length;
+    m = (r.cancelled ? '中止しました。' : '') + r.copied + '個をコピーしました' + (n ? `(失敗 ${n}件)\n` + r.failures.slice(0, 20).map(x => '・' + x).join('\n') + (n > 20 ? `\nほか${n - 20}件` : '') : '');
+  } else if (!p && !b) m = '「確認する」を押すと、コピーされるファイルの一覧が出ます。この時点ではまだ何もコピーしません。\n\nファイルはこの端末の中だけで処理し、インターネットには送りません。';
+  $('msg').textContent = m; $('msg').hidden = !m; $('msg').className = S.error || !supported ? 'err' : '';
+  $('sum').hidden = $('filter').hidden = $('list').hidden = !p;
+  if (p) {
+    const c = a => p.items.filter(i => i.act === a).length;
+    $('sum').textContent = ['new','update','both','same','older','bad'].filter((a, i) => i < 2 || a === 'same' || c(a)).map(a => (a === 'same' ? '同じ内容' : LABEL[a]) + ' ' + c(a)).join(' ・ ');
+    list();
+    const todo = p.items.filter(i => COPIES.has(i.act));
+    $('copy').disabled = !todo.length && !p.dirs.length && !(p.sub && !p.handles.has(''));
+    $('copy').textContent = todo.length ? `${todo.length}個をコピー(${size(todo.reduce((n, i) => n + i.size, 0))})` : $('copy').disabled ? 'コピー不要' : 'フォルダだけ作る';
+  }
+  $('copy').hidden = S.phase !== 'planned';
+  $('busy').hidden = !b;
+  $('check').textContent = b ? '中止' : p ? 'もう一度確認' : '確認する';
+  $('check').disabled = b ? S.engine.cancel : !(S.src && S.dst);
+}
+function list() {
+  const all = S.plan.items.filter(i => SHOW[$('filter').value](i.act)), MAX = 300;
+  const rows = all.slice(0, MAX).map(i => {
+    const li = document.createElement('li'), s = document.createElement('span');
+    s.className = 'sub'; s.textContent = LABEL[i.act] + ' ・ ' + size(i.size) + (i.note ? ' ・ ' + i.note : '');
+    li.append(i.rel, s); return li;
+  });
+  if (all.length > MAX || !all.length) {
+    const li = document.createElement('li'); li.className = 'sub';
+    li.textContent = all.length ? `ほか${all.length - MAX}個` : '該当するファイルはありません'; rows.push(li);
+  }
+  $('list').replaceChildren(...rows);
+}
+function reset() { if (busy()) return; Object.assign(S, {phase: 'idle', plan: null, result: null, error: ''}); render(); }
+async function pick(which) {
+  let h;
+  try { h = await showDirectoryPicker({id: which, mode: which === 'dst' ? 'readwrite' : 'read'}); }
+  catch (e) { if (e.name !== 'AbortError') { reset(); S.error = 'フォルダを開けません: ' + why(e); render(); } return; }
+  S[which] = h;
+  if (S.src && S.dst) $('sub').checked = key(S.src.name) !== key(S.dst.name);
+  reset();
+}
+function engine(total) {
+  let last = 0;
+  $('stat').textContent = '準備しています…';
+  if (total) $('bar').value = 0; else $('bar').removeAttribute('value');
+  return S.engine = new Engine(S.src, S.dst, (n, name) => {
+    const now = Date.now(); if (now - last < 150) return; last = now;
+    if (total) { $('bar').value = Math.min(1, n / total); $('stat').textContent = 'この画面を開いたままにしてください: ' + name; }
+    else $('stat').textContent = n ? `${n}個を確認: ${name}` : 'コピー先を調べています: ' + name;
+  }, journal);
+}
+let lock = null;
+async function awake(on) {
+  try { if (on) lock = await navigator.wakeLock.request('screen'); else if (lock) { await lock.release(); lock = null; } } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (busy() && !document.hidden) awake(true); });
+addEventListener('beforeunload', e => { if (S.phase === 'copying') e.preventDefault(); });
+
+async function check() {
+  if (busy()) { S.engine.cancel = true; render(); return; }
+  reset();
+  const o = {sub: $('sub').checked ? S.src.name : null, any: $('any').checked, conf: $('conf').value};
+  if ($('sub').checked && !o.sub) { S.error = 'コピー元の名前が分からないため、「同じ名前のフォルダを作る」のチェックを外してください。'; render(); return; }
+  S.phase = 'planning'; const e = engine(0); render(); awake(true);
+  try { S.plan = await e.plan(o); S.phase = 'planned'; $('filter').value = S.plan.items.some(i => COPIES.has(i.act)) ? 'copy' : 'all'; }
+  catch (x) { S.phase = 'idle'; if (!(x instanceof Cancelled)) S.error = why(x); }
+  await awake(false); render();
+}
+async function copy() {
+  if (S.phase !== 'planned') return;
+  try {
+    if (S.dst.requestPermission && await S.dst.requestPermission({mode: 'readwrite'}) !== 'granted') { S.error = 'コピー先への書き込みが許可されませんでした。'; render(); return; }
+  } catch {}
+  S.error = ''; S.phase = 'copying';
+  const e = engine(Math.max(1, S.plan.items.reduce((n, i) => n + (COPIES.has(i.act) ? i.size : 0), 0)));
+  render(); awake(true);
+  try { S.result = await e.run(S.plan); S.phase = 'done'; } catch (x) { S.phase = 'planned'; S.error = why(x); }
+  await awake(false); render(); scrollTo(0, 0);
+}
+$('src').onclick = () => pick('src'); $('dst').onclick = () => pick('dst');
+$('check').onclick = check; $('copy').onclick = copy;
+for (const i of ['sub','any','conf']) $(i).onchange = reset;
+$('filter').onchange = list;
+render();
+</script>
+</body>
+</html>
